@@ -2,7 +2,9 @@ package publishing
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"mime"
@@ -20,10 +22,10 @@ var digestPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type boundary struct{ deps Dependencies }
 type mutation struct {
-	Snapshot         json.RawMessage `json:"snapshot"`
-	Digest           string          `json:"digest"`
-	IdempotencyKey   string          `json:"idempotencyKey"`
-	ExpectedRevision *uint64         `json:"expectedRevision,omitempty"`
+	Snapshot         jsonv1.RawMessage `json:"snapshot"`
+	Digest           string            `json:"digest"`
+	IdempotencyKey   string            `json:"idempotencyKey"`
+	ExpectedRevision *uint64           `json:"expectedRevision,omitempty"`
 }
 type errorBody struct {
 	Error errorDetail `json:"error"`
@@ -131,9 +133,8 @@ func (b boundary) write(w http.ResponseWriter, r *http.Request, appendRevision b
 		}
 	}
 	var input mutation
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || !keyPattern.MatchString(input.IdempotencyKey) || !digestPattern.MatchString(input.Digest) {
+	decoder := jsontext.NewDecoder(bytes.NewReader(body), jsonv1.DefaultOptionsV1())
+	if err := jsonv2.UnmarshalDecode(decoder, &input, jsonv1.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true)); err != nil || !keyPattern.MatchString(input.IdempotencyKey) || !digestPattern.MatchString(input.Digest) {
 		fail(w, 400, "invalid_request")
 		return
 	}
@@ -218,11 +219,11 @@ func (b boundary) read(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, 200, struct {
-		ID       string          `json:"id"`
-		Revision uint64          `json:"revision"`
-		Digest   string          `json:"digest"`
-		Snapshot json.RawMessage `json:"snapshot"`
-	}{saved.ID, saved.Revision, validated.Digest, json.RawMessage(validated.JSON)})
+		ID       string            `json:"id"`
+		Revision uint64            `json:"revision"`
+		Digest   string            `json:"digest"`
+		Snapshot jsonv1.RawMessage `json:"snapshot"`
+	}{saved.ID, saved.Revision, validated.Digest, jsonv1.RawMessage(validated.JSON)})
 }
 
 func (b boundary) delete(w http.ResponseWriter, r *http.Request) {
@@ -281,5 +282,11 @@ func respond(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
 	// Only fixed response DTOs reach this function. A write failure means the
 	// connection has gone away; HTTP cannot send a second response to that client.
-	_ = json.NewEncoder(w).Encode(value)
+	// Buffer first to retain the legacy encoder's no-write-on-marshal-error
+	// behavior and its single newline-terminated writer call.
+	data, err := jsonv2.Marshal(value, jsonv1.DefaultOptionsV1())
+	if err != nil {
+		return
+	}
+	_, _ = w.Write(append(data, '\n'))
 }
